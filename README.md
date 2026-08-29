@@ -1,131 +1,133 @@
-# 🐍 Anti-Venom: Self-Healing DevOps Swarm
+# Anti-Venom: Self-Healing DevOps Swarm
 
-A multi-agent system that **autonomously detects, diagnoses, and fixes failures** in a containerized application — no human intervention required. Features a persistent **memory layer** that learns from past incidents, making repeated fixes faster.
+Anti-Venom is a multi-agent system designed to autonomously detect, diagnose, and remediate failures in containerized applications without human intervention. The system incorporates a persistent memory layer that records and learns from historical incidents, optimizing the speed and accuracy of future remediations.
 
 ---
 
 ## Architecture
 
-```
+```text
 ┌─────────────────────────────────────────────────────────┐
-│                    Docker Compose Stack                  │
-│  ┌─────────┐    ┌──────────┐    ┌───────────────────┐  │
-│  │  Redis   │◄───│  Worker   │    │   API (FastAPI)    │  │
-│  │  :6379   │    │  :8001   │    │   :8000           │  │
-│  └─────────┘    └──────────┘    │  /health /metrics  │  │
-│                                  │  /tasks            │  │
-│                                  └───────────────────┘  │
+│                    Docker Compose Stack                 │
+│  ┌─────────┐    ┌──────────┐    ┌───────────────────┐   │
+│  │  Redis  │◄───│  Worker  │    │   API (FastAPI)   │   │
+│  │  :6379  │    │  :8001   │    │   :8000           │   │
+│  └─────────┘    └──────────┘    │  /health /metrics │   │
+│                                 │  /tasks           │   │
+│                                 └───────────────────┘   │
 │  ┌─────────────────┐                                    │
-│  │   Prometheus     │  ◄── scrapes /metrics              │
-│  │   :9090          │                                    │
+│  │   Prometheus    │  ◄── scrapes /metrics              │
+│  │   :9090         │                                    │
 │  └─────────────────┘                                    │
 └─────────────────────────────────────────────────────────┘
         │ Docker API + HTTP health checks
         ▼
 ┌─────────────────────────────────────────────────────────┐
-│              Self-Healing Agent Swarm                    │
+│              Self-Healing Agent Swarm                   │
 │                                                         │
-│  ┌──────────────┐     ┌──────────────────┐             │
-│  │ Monitor Agent │────▶│ Diagnosis Agent   │             │
-│  │ (detect)      │     │ (root-cause)      │◄── Memory  │
-│  └──────────────┘     └────────┬─────────┘   (SQLite)  │
+│  ┌──────────────┐     ┌──────────────────┐              │
+│  │ Monitor Agent│────▶│ Diagnosis Agent  │              │
+│  │ (detect)     │     │ (root-cause)     │◄── Memory    │
+│  └──────────────┘     └────────┬─────────┘   (SQLite)   │
 │                                │                        │
-│                      ┌────────▼─────────┐              │
-│                      │ Remediation Agent │              │
-│                      │ (fix via Docker)  │              │
-│                      └────────┬─────────┘              │
-│                               │                        │
-│                      ┌────────▼─────────┐              │
-│                      │ Verifier Agent    │──▶ Memory    │
-│                      │ (confirm fix)     │   (store)    │
-│                      └──────────────────┘              │
+│                      ┌────────▼─────────┐               │
+│                      │ Remediation Agent│               │
+│                      │ (fix via Docker) │               │
+│                      └────────┬─────────┘               │
+│                               │                         │
+│                      ┌────────▼─────────┐               │
+│                      │ Verifier Agent   │──▶ Memory     │
+│                      │ (confirm fix)    │   (store)     │
+│                      └──────────────────┘               │
 └─────────────────────────────────────────────────────────┘
 ```
 
-### Agent Pipeline (sequential, reliable)
+### Agent Pipeline
 
-* **Monitor**: Checks Docker API, HTTP, Prometheus.
-* **Diagnosis**: Maps anomalies to root causes, queries memory for similar issues, supports optional Groq LLM validation.
-* **Remediation**: Executes Docker Compose actions safely.
-* **Verifier**: Verifies recovery, initiates cooldown.
-* **Memory**: Local SQLite-backed memory store. Uses `sentence-transformers` (`all-MiniLM-L6-v2`) to compute text embeddings and perform fast in-memory cosine similarity searches. It degrades gracefully to keyword/tag matching if the model isn't available or the DB is empty. Fully offline by default, no API keys required.
+The system operates on a sequential pipeline to ensure reliable incident resolution:
 
-### 3 Supported Failure Modes
+* **Monitor**: Periodically polls the Docker API, application HTTP endpoints, and Prometheus metrics to detect anomalies.
+* **Diagnosis**: Correlates anomalies to identify root causes, queries the memory layer for historically similar issues, and supports optional LLM validation (via Groq).
+* **Remediation**: Safely executes idempotent Docker Compose actions to restore service availability.
+* **Verifier**: Validates system recovery post-remediation and enforces cooldown periods.
+* **Memory**: A local, SQLite-backed storage layer utilizing `sentence-transformers` (`all-MiniLM-L6-v2`) to compute text embeddings and execute in-memory cosine similarity searches. It gracefully degrades to keyword and tag matching if the embedding model is unavailable or the database is unpopulated. The system is designed to be fully offline by default.
 
-| # | Failure | Injection | Auto-Fix |
-|---|---------|-----------|----------|
-| 1 | Container crash | Kill api or worker | Restart the crashed container |
-| 2 | Config corruption | Write bad Redis URL to config | Restore config from backup + recreate containers |
-| 3 | Dependency failure | Stop Redis | Restart Redis container |
+### Supported Failure Modes
+
+| # | Failure Type | Injection Method | Automated Remediation |
+|---|--------------|------------------|-----------------------|
+| 1 | Container crash | Terminate API or worker process | Restart the affected container |
+| 2 | Config corruption | Write invalid Redis URL to configuration | Restore known-good configuration backup and recreate containers |
+| 3 | Dependency failure | Terminate Redis container | Restart Redis container |
 
 ---
 
 ## Prerequisites
 
-- **Docker** + **Docker Compose** (v2)
-- **Python 3.11+**
-- **pip** (Python package manager)
-- Optional: **Groq API key** (for LLM-enhanced diagnosis — system works without it)
+* Docker and Docker Compose (v2)
+* Python 3.11+
+* `pip` (Python package manager)
+* *Optional*: Groq API key for LLM-enhanced diagnosis (the system functions independently using rule-based fallback).
 
 ---
 
 ## Quick Start
 
-### 1. Clone and enter the project
+### 1. Initialization
+Clone the repository and enter the project directory:
 ```bash
+git clone <repository_url>
 cd anti-venom
 ```
 
-### 2. Start everything
+### 2. Startup
+Install dependencies and build the Docker Compose stack:
 ```bash
 chmod +x scripts/start.sh scripts/demo.sh
 ./scripts/start.sh
 ```
+This script handles Python environment setup, container orchestration, and waits for health checks to pass.
 
-This will:
-- Install Python agent dependencies
-- Build and start Docker Compose stack (api, worker, redis, prometheus)
-- Wait for health checks to pass
-
-### 3. Run the agent swarm
+### 3. Execution
+Start the orchestrator loop:
 ```bash
 python -m agents.orchestrator
 ```
+The orchestrator polls the system state every 10 seconds to detect and resolve issues.
 
-The orchestrator will poll every 10 seconds, detect issues, and fix them automatically.
-
-### 4. Inject a failure (in another terminal)
+### 4. Failure Injection
+In a separate terminal, use the chaos injection CLI to trigger failures:
 ```bash
 # Crash the API service
 python chaos/inject.py crash --service api
 
-# Corrupt configuration
+# Corrupt configuration files
 python chaos/inject.py config-corrupt
 
-# Kill Redis
+# Terminate Redis
 python chaos/inject.py redis-down
 
-# Random failure
+# Random failure injection
 python chaos/inject.py random
 ```
 
-### 5. Watch the magic ✨
-Switch back to the orchestrator terminal and watch the agents detect the failure, diagnose it, execute a fix, and verify recovery — all logged in real-time.
+Monitor the orchestrator terminal to observe the agent swarm detecting, diagnosing, and resolving the injected failures in real-time.
 
 ---
 
-## Live Demo Script
+## Live Demo
+
+A demonstration script is provided to automate the setup and failure injection process:
 
 ```bash
-# Terminal 1: Start the stack and run the orchestrator
+# Terminal 1: Start stack and orchestrator
 ./scripts/start.sh
 python -m agents.orchestrator
 
-# Terminal 2: Inject a failure
+# Terminal 2: Inject failure
 ./scripts/demo.sh crash --service api
 
-# Watch Terminal 1: agents detect → diagnose → fix → verify
-# Inject again to see memory speed up the second diagnosis!
+# Inject again to observe memory-accelerated diagnosis
 ./scripts/demo.sh crash --service api
 ```
 
@@ -133,75 +135,59 @@ python -m agents.orchestrator
 
 ## Project Structure
 
-```
+```text
 anti-venom/
-├── docker-compose.yml          # Stack: api + worker + redis + prometheus
-├── prometheus.yml              # Prometheus scrape config
-├── requirements.txt            # Agent dependencies
-├── .env.example                # Example environment variables
-├── .gitignore
-│
+├── docker-compose.yml          # Core stack: api, worker, redis, prometheus
+├── prometheus.yml              # Prometheus scrape configuration
+├── requirements.txt            # Python dependencies
+├── .env.example                # Environment variable template
 ├── app/
-│   ├── api/                    # FastAPI service
-│   │   ├── Dockerfile
-│   │   ├── main.py             # /health, /metrics, /tasks endpoints
-│   │   └── requirements.txt
-│   └── worker/                 # Background task processor
-│       ├── Dockerfile
-│       ├── main.py             # Polls Redis for pending tasks
-│       └── requirements.txt
-│
-├── agents/                     # Self-healing agent swarm
-│   ├── __init__.py
-│   ├── memory.py               # SQLite incident store + similarity retrieval
-│   ├── monitor.py              # Health check + anomaly detection
-│   ├── diagnosis.py            # Root-cause analysis (rules + optional LLM)
-│   ├── remediation.py          # Docker-based fix execution
-│   ├── verifier.py             # Post-fix verification + memory storage
-│   └── orchestrator.py         # Main loop: detect → diagnose → fix → verify
-│
-├── chaos/                      # Failure injection tools
-│   ├── __init__.py
-│   └── inject.py               # CLI: crash, config-corrupt, redis-down, restore
-│
-├── config/                     # Mounted config for Docker services
-│   ├── .env                    # Active config (may be corrupted by chaos)
-│   └── .env.backup             # Known-good backup (restored by remediation)
-│
+│   ├── api/                    # FastAPI application layer
+│   └── worker/                 # Redis-backed background processor
+├── agents/                     # Self-healing swarm logic
+│   ├── memory.py               # SQLite storage and vector retrieval
+│   ├── monitor.py              # Health and anomaly detection
+│   ├── diagnosis.py            # Root-cause analysis engine
+│   ├── remediation.py          # Docker command execution
+│   ├── verifier.py             # Post-action validation
+│   └── orchestrator.py         # Control loop
+├── chaos/                      # Failure injection utilities
+│   └── inject.py               
+├── config/                     # Mounted service configurations
+│   ├── .env                    # Active configuration (susceptible to corruption)
+│   └── .env.backup             # Known-good configuration state
 ├── scripts/
-│   ├── start.sh                # One-command startup
-│   └── demo.sh                 # One-command demo (inject + watch)
-│
-└── data/                       # Created at runtime
-    └── incidents.db            # SQLite memory store
+│   ├── start.sh                # Initialization script
+│   └── demo.sh                 # Demonstration script
+└── data/                       
+    └── incidents.db            # SQLite incident database (created at runtime)
 ```
 
 ---
 
 ## Memory Layer
 
-The memory layer is the **key differentiator** — it gives the system a genuine "learns over time" quality.
+The memory layer enables the system to continuously learn from operational history, accelerating future incident response.
 
-### How It Works
+### Mechanism
 
-1. **Every incident is stored** — whether resolved or failed — including symptoms, tags, root cause hypothesis, actions taken, outcome, and resolution time.
+1. **Storage**: Every incident (resolved, failed, or escalated) is persistently recorded alongside its symptoms, tags, root cause hypothesis, applied actions, and resolution time.
+2. **Retrieval**: During active anomalies, the Diagnosis Agent queries memory for similar past incidents using vector embeddings (cosine similarity) or weighted keyword matching.
+3. **Application**: If matching historical incidents are identified, previously successful actions are prioritized and diagnosis confidence is increased.
 
-2. **On new incidents**, the Diagnosis Agent queries memory for similar past incidents using tag/keyword matching (tags weighted 2x vs symptoms).
+### Inspection
 
-3. **If similar resolved incidents are found**, their successful actions are prepended to the action list and confidence is boosted — the system recalls what worked before.
-
-### Inspecting the Memory
+You can inspect the SQLite memory database programmatically:
 
 ```bash
-# Python one-liner to check stats
-python -c "from agents.memory import IncidentMemory; m = IncidentMemory(); print(m.get_stats())"
+# Check memory statistics
+python -c "from agents.memory import IncidentMemory; print(IncidentMemory().get_stats())"
 
-# View recent incidents
+# View recent incident history
 python -c "
 from agents.memory import IncidentMemory
 import json
-m = IncidentMemory()
-for inc in m.get_recent(5):
+for inc in IncidentMemory().get_recent(5):
     print(json.dumps(inc, indent=2))
 "
 ```
@@ -211,15 +197,15 @@ for inc in m.get_recent(5):
 | Column | Type | Description |
 |--------|------|-------------|
 | `id` | TEXT (UUID) | Unique incident identifier |
-| `timestamp` | TEXT (ISO 8601) | When the incident was detected |
-| `symptoms` | TEXT (JSON) | List of symptom descriptions |
-| `tags` | TEXT (JSON) | Categorization tags (e.g., `container_crash`, `redis_down`) |
+| `timestamp` | TEXT | ISO 8601 detection timestamp |
+| `symptoms` | TEXT (JSON) | Serialized list of symptom descriptors |
+| `tags` | TEXT (JSON) | Categorization tags (e.g., `container_crash`) |
 | `root_cause` | TEXT | Diagnosed root cause |
-| `actions_taken` | TEXT (JSON) | List of remediation actions executed |
-| `outcome` | TEXT | `resolved`, `failed`, or `escalated` |
-| `resolution_time_seconds` | REAL | Total time from detection to resolution |
-| `notes` | TEXT | Freeform notes |
-| `embedding` | BLOB | **Extension point** for future vector similarity |
+| `actions_taken` | TEXT (JSON) | Serialized list of executed remediation actions |
+| `outcome` | TEXT | Final status (`resolved`, `failed`, or `escalated`) |
+| `resolution_time_seconds` | REAL | Total time elapsed from detection to resolution |
+| `notes` | TEXT | Freeform analytical notes |
+| `embedding` | BLOB | Serialized numpy vector for semantic similarity |
 
 ---
 
@@ -229,48 +215,42 @@ for inc in m.get_recent(5):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `GROQ_API_KEY` | *(unset)* | Optional Groq API key for LLM-enhanced diagnosis |
-| `DRY_RUN` | `false` | Log actions without executing them |
-| `POLL_INTERVAL` | `10` | Seconds between health check cycles |
-| `COOLDOWN` | `15` | Seconds to wait before verifying a fix |
-| `DB_PATH` | `data/incidents.db` | Path to SQLite memory database |
+| `GROQ_API_KEY` | *(unset)* | Optional Groq API key for LLM-based diagnosis |
+| `DRY_RUN` | `false` | Log intended remediation actions without execution |
+| `POLL_INTERVAL` | `10` | Frequency of health check polling in seconds |
+| `COOLDOWN` | `15` | Required wait time before verifying a fix |
+| `DB_PATH` | `data/incidents.db` | Relative path to the SQLite memory database |
 
-### Orchestrator CLI Options
+### Orchestrator CLI Arguments
 
-```bash
-python -m agents.orchestrator --help
-
+```text
 Options:
   --poll-interval  Seconds between health checks (default: 10)
   --cooldown       Seconds before verification (default: 15)
   --dry-run        Log actions without executing
   --compose-file   Path to docker-compose.yml
   --db-path        Path to SQLite database
-  --once           Run single cycle and exit
+  --once           Execute a single monitoring cycle and exit
 ```
 
 ---
 
 ## Testing
 
-The project uses `pytest` with markers to separate fast unit tests from slower integration tests.
+The test suite utilizes `pytest` and segregates fast unit tests from slower, Docker-dependent integration tests.
 
 ### Unit Tests
-Unit tests run entirely in memory with mocked Docker and Redis clients. They are fast and run on every commit.
+Unit tests execute entirely in-memory using mocked Docker and Redis clients.
 
 ```bash
-# Run all unit tests
 pytest -m unit -v
 ```
 
 ### Integration Tests
-Integration tests spin up the real Docker Compose stack, inject a failure, and verify the orchestrator can heal it.
+Integration tests provision a localized Docker Compose stack, inject failures, and assert orchestrator recovery.
 
 ```bash
-# Ensure the stack is running first
 ./scripts/start.sh
-
-# Run the integration test
 pytest -m integration -v
 ```
 
@@ -278,63 +258,36 @@ pytest -m integration -v
 
 ## LLM Integration (Optional)
 
-The system works **entirely without an LLM** using rule-based diagnosis for all 3 failure modes. Adding an LLM enhances the diagnosis with richer reasoning.
+The swarm is designed to operate entirely offline utilizing strict, rule-based diagnostic algorithms. However, an LLM can be integrated to provide deeper analytical reasoning.
 
-### Setup with Groq (free tier)
+### Setup (Groq)
 
 ```bash
 export GROQ_API_KEY=gsk_your_key_here
 python -m agents.orchestrator
 ```
 
-The Diagnosis Agent will use Groq's Llama 3 model to:
-- Confirm or refine the rule-based root cause
-- Suggest additional remediation steps
-- Provide human-readable reasoning in logs
+When enabled, the Diagnosis Agent utilizes the LLM to:
+* Validate or refine rule-based root cause hypotheses
+* Propose supplementary remediation steps
+* Log human-readable incident reasoning
 
-### Fallback Behavior
-
-If `GROQ_API_KEY` is not set or the `groq` package isn't installed, the system falls back to pure rule-based diagnosis with no degradation in fix accuracy for the supported failure modes.
+If the API key is omitted or the dependency is uninstalled, the system defaults to rule-based diagnosis without degradation in accuracy for standard failure modes.
 
 ---
 
-## What's Next
+## Future Roadmap
 
-### Near-term Improvements
-- [ ] **Embedding-based similarity**: Replace keyword matching with sentence-transformers + cosine similarity using the `embedding` column
-- [ ] **Pre-seeded memory**: Ship with 2-3 example incidents per failure type for immediate "memory hits"
-- [ ] **Richer Prometheus integration**: Parse actual metric values for latency spikes, error rate thresholds
-- [ ] **Grafana dashboard**: Visualize incidents, resolution times, and system health
-
-### Advanced Extensions
-- [ ] **LangGraph orchestration**: Replace the simple loop with a proper agent graph for parallel diagnosis
-- [ ] **More failure modes**: CPU spikes (via `stress`), network partitions, disk pressure
-- [ ] **Web UI**: Real-time incident dashboard showing agent reasoning and memory
-- [ ] **Kubernetes migration**: Replace Docker Compose with K8s + operator pattern
-- [ ] **Webhook/Slack alerts**: Escalation notifications when auto-fix fails
-- [ ] **A/B remediation**: Try multiple fix strategies and learn which works best
-
----
-
-## Tech Stack
-
-| Component | Technology | Purpose |
-|-----------|------------|---------|
-| Container orchestration | Docker Compose | Run api + worker + redis + prometheus |
-| API service | FastAPI + Uvicorn | HTTP endpoints + Prometheus metrics |
-| Worker | Python + Redis | Background task processing |
-| Monitoring | Prometheus | Metrics scraping |
-| Agent runtime | Python 3.11+ | All agent logic |
-| Memory store | SQLite | Incident history + similarity retrieval |
-| LLM (optional) | Groq API (Llama 3) | Enhanced diagnosis reasoning |
-| Chaos injection | Custom Python CLI | Controlled failure injection |
+* **Pre-seeded Memory**: Initialize the database with curated example incidents for immediate out-of-the-box memory retrieval hits.
+* **Prometheus Integration**: Parse native metrics to detect latency anomalies and error rate violations.
+* **Observability Dashboard**: Implement a Grafana configuration to visualize incident frequency, resolution times, and system health.
+* **Agent Orchestration**: Migrate to LangGraph for parallel, graph-based agent routing and diagnosis.
+* **Expanded Failure Modes**: Introduce testing for CPU saturation, network partitioning, and I/O pressure.
+* **Infrastructure Evolution**: Deprecate Docker Compose in favor of a Kubernetes Operator pattern.
+* **Alerting**: Webhook integration for escalations upon failed autonomous resolution.
 
 ---
 
 ## License
 
-MIT
-
----
-
-*Built with 🐍 Anti-Venom — because the best incident response is the one that handles itself.*
+MIT License
