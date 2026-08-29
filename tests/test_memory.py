@@ -2,6 +2,26 @@ import pytest
 import sqlite3
 import uuid
 import time
+from unittest.mock import patch, MagicMock
+
+@pytest.fixture
+def mock_model():
+    with patch('agents.memory.IncidentMemory._get_model') as mock_get_model:
+        model = MagicMock()
+        def mock_encode(text, **kwargs):
+            import numpy as np
+            if 'redis' in text.lower():
+                return np.array([1.0, 0.0, 0.0], dtype=np.float32)
+            elif 'config' in text.lower():
+                return np.array([0.0, 1.0, 0.0], dtype=np.float32)
+            elif 'crash' in text.lower():
+                return np.array([0.0, 0.0, 1.0], dtype=np.float32)
+            else:
+                return np.array([0.5, 0.5, 0.5], dtype=np.float32)
+                
+        model.encode.side_effect = mock_encode
+        mock_get_model.return_value = model
+        yield mock_get_model
 
 @pytest.mark.unit
 def test_store_and_retrieve_incident(memory):
@@ -111,9 +131,77 @@ def test_retrieve_similar_no_match(seeded_memory):
     assert len(similar) == 0
 
 @pytest.mark.unit
-def test_retrieve_similar_excludes_failed(seeded_memory):
+def test_retrieve_similar_excludes_failed(seeded_memory, mock_model):
+    mock_model.return_value = None  # Force tag fallback
     similar = seeded_memory.retrieve_similar(symptoms=[], tags=["worker"])
     assert len(similar) == 0
+
+@pytest.mark.unit
+def test_retrieve_similar_with_embeddings(memory, mock_model):
+    # Store incidents with embeddings
+    memory.store_incident({"id": "redis-1", "outcome": "resolved", "symptoms": ["redis timeout"]})
+    memory.store_incident({"id": "config-1", "outcome": "resolved", "symptoms": ["config error"]})
+    
+    # Query for redis
+    similar = memory.retrieve_similar(symptoms=["redis is down"], tags=[])
+    assert len(similar) == 1  # Only redis-1 should match above threshold
+    assert similar[0]["id"] == "redis-1"
+    assert similar[0]["score"] > 0.9  # Should be 1.0
+    
+    # Query for config
+    similar = memory.retrieve_similar(symptoms=["config missing"], tags=[])
+    assert len(similar) == 1
+    assert similar[0]["id"] == "config-1"
+
+@pytest.mark.unit
+def test_retrieve_similar_fallback(memory, mock_model):
+    # Store an incident
+    memory.store_incident({"id": "crash-1", "outcome": "resolved", "symptoms": ["container crashed"], "tags": ["crash"]})
+    
+    # Force _get_model to return None (simulate load failure)
+    mock_model.return_value = None
+    
+    # Query should fallback to tag matching
+    similar = memory.retrieve_similar(symptoms=[], tags=["crash"])
+    assert len(similar) == 1
+    assert similar[0]["id"] == "crash-1"
+    # Tag score for 1 tag match is 2.0
+    assert similar[0]["score"] == 2.0
+
+@pytest.mark.unit
+def test_concurrent_store_and_retrieve(memory, mock_model):
+    """Test that thread A storing an incident makes it immediately visible to thread B retrieving it."""
+    import threading
+    
+    store_event = threading.Event()
+    
+    def thread_a_store():
+        memory.store_incident({
+            "id": "concurrent-id", 
+            "outcome": "resolved", 
+            "symptoms": ["redis timeout"], 
+            "tags": ["redis"]
+        })
+        store_event.set()
+        
+    def thread_b_retrieve():
+        # Wait for thread A to finish storing
+        store_event.wait(timeout=2.0)
+        # Immediately retrieve
+        return memory.retrieve_similar(symptoms=["redis is down"], tags=["redis"])
+        
+    t_a = threading.Thread(target=thread_a_store)
+    
+    # We will run thread B in the main thread to capture return value
+    t_a.start()
+    
+    similar = thread_b_retrieve()
+    t_a.join()
+    
+    assert len(similar) == 1
+    assert similar[0]["id"] == "concurrent-id"
+    # The cache lock ensures we can read the newly written cache entry or rebuild it safely
+    assert similar[0]["score"] > 0
 
 @pytest.mark.unit
 def test_retrieve_similar_scoring_order(seeded_memory):

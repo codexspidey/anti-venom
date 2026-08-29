@@ -16,6 +16,13 @@ class IncidentMemory:
         self.db_path = db_path
         self._write_lock = threading.Lock()
         
+        # Caching and model states for embeddings
+        self._embedding_cache: Dict[str, Any] = {}
+        self._cache_lock = threading.Lock()
+        self._model = None
+        self._model_lock = threading.Lock()
+        self._model_load_failed = False
+        
         # Ensure data directory exists
         os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
         
@@ -41,6 +48,37 @@ class IncidentMemory:
             ''')
             conn.commit()
 
+    def _get_model(self):
+        """Lazily loads the sentence-transformers model."""
+        if self._model is not None or self._model_load_failed:
+            return self._model
+            
+        with self._model_lock:
+            if self._model is not None or self._model_load_failed:
+                return self._model
+            try:
+                from sentence_transformers import SentenceTransformer
+                logger.info("Loading sentence-transformers model (all-MiniLM-L6-v2)...")
+                self._model = SentenceTransformer('all-MiniLM-L6-v2')
+                return self._model
+            except Exception as e:
+                logger.warning(f"Failed to load sentence-transformers model. Falling back to tag matching. Error: {e}")
+                self._model_load_failed = True
+                return None
+
+    def _get_embedding(self, text: str) -> Optional[bytes]:
+        """Generates an embedding and serializes it to bytes."""
+        model = self._get_model()
+        if not model:
+            return None
+        try:
+            import numpy as np
+            emb = model.encode(text, convert_to_numpy=True)
+            return emb.astype(np.float32).tobytes()
+        except Exception as e:
+            logger.error(f"Error generating embedding: {e}")
+            return None
+
     def store_incident(self, incident: Dict[str, Any]) -> str:
         """Stores a new incident and returns its generated UUID."""
         incident_id = incident.get('id', str(uuid.uuid4()))
@@ -53,28 +91,35 @@ class IncidentMemory:
         resolution_time = incident.get('resolution_time_seconds', 0.0)
         notes = incident.get('notes', '')
 
+        # Generate embedding from descriptive text
+        text_to_embed = f"Symptoms: {symptoms} | Tags: {tags} | Cause: {root_cause} | Notes: {notes}"
+        embedding_bytes = self._get_embedding(text_to_embed)
+
         with self._write_lock:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
                 cursor.execute('''
                     INSERT INTO incidents (
                         id, timestamp, symptoms, tags, root_cause, 
-                        actions_taken, outcome, resolution_time_seconds, notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (incident_id, timestamp, symptoms, tags, root_cause, actions_taken, outcome, resolution_time, notes))
+                        actions_taken, outcome, resolution_time_seconds, notes, embedding
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (incident_id, timestamp, symptoms, tags, root_cause, actions_taken, outcome, resolution_time, notes, embedding_bytes))
                 conn.commit()
+                
+        if embedding_bytes:
+            try:
+                import numpy as np
+                with self._cache_lock:
+                    self._embedding_cache[incident_id] = np.frombuffer(embedding_bytes, dtype=np.float32)
+            except ImportError:
+                pass
             
         logger.info(f"Stored incident {incident_id} with outcome '{outcome}'")
         return incident_id
 
-    def retrieve_similar(self, symptoms: List[str], tags: List[str], limit: int = 5) -> List[Dict[str, Any]]:
+    def retrieve_similar(self, symptoms: List[str], tags: List[str], limit: int = 5, threshold: float = 0.65) -> List[Dict[str, Any]]:
         """
-        Retrieves similar past incidents based on simple keyword/tag matching.
-        
-        EXTENSION POINT: 
-        Currently uses basic Jaccard-like tag/symptom overlap scoring. 
-        In the future, utilize the 'embedding' column for dense vector similarity 
-        (e.g., pgvector style or cosine similarity with SentenceTransformers).
+        Retrieves similar past incidents based on vector similarity or fallback keyword matching.
         """
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
@@ -82,13 +127,66 @@ class IncidentMemory:
             cursor.execute("SELECT * FROM incidents WHERE outcome = 'resolved'")
             rows = cursor.fetchall()
 
+        if not rows:
+            return []
+            
+        model = self._get_model()
+        has_embeddings = any(row['embedding'] is not None for row in rows)
+        
+        if model and has_embeddings:
+            try:
+                import numpy as np
+                query_text = f"Symptoms: {json.dumps(symptoms)} | Tags: {json.dumps(tags)} | Cause:  | Notes: "
+                query_emb = model.encode(query_text, convert_to_numpy=True).astype(np.float32)
+                
+                query_norm = np.linalg.norm(query_emb)
+                if query_norm > 0:
+                    query_emb = query_emb / query_norm
+                    
+                scored_incidents = []
+                for row in rows:
+                    if row['embedding'] is None:
+                        continue
+                        
+                    inc_id = row['id']
+                    with self._cache_lock:
+                        if inc_id not in self._embedding_cache:
+                            self._embedding_cache[inc_id] = np.frombuffer(row['embedding'], dtype=np.float32)
+                        doc_emb = self._embedding_cache[inc_id]
+                        
+                    doc_norm = np.linalg.norm(doc_emb)
+                    if doc_norm > 0:
+                        doc_emb_normalized = doc_emb / doc_norm
+                        score = float(np.dot(query_emb, doc_emb_normalized))
+                    else:
+                        score = 0.0
+                        
+                    if score >= threshold:
+                        incident = dict(row)
+                        incident['symptoms'] = json.loads(incident['symptoms'])
+                        incident['tags'] = json.loads(incident['tags'])
+                        incident['actions_taken'] = json.loads(incident['actions_taken'])
+                        incident['score'] = score
+                        del incident['embedding']
+                        scored_incidents.append(incident)
+                        
+                scored_incidents.sort(key=lambda x: (x['score'], x['timestamp']), reverse=True)
+                return scored_incidents[:limit]
+            except Exception as e:
+                logger.warning(f"Vector similarity failed, falling back to tag matching. Error: {e}")
+        else:
+            if not model:
+                logger.debug("SentenceTransformer not available, using tag matching fallback.")
+            else:
+                logger.debug("No embeddings found in DB, using tag matching fallback.")
+
+        # Fallback: Simple scoring mechanism
         scored_incidents = []
         for row in rows:
             incident = dict(row)
             row_symptoms = set(json.loads(incident['symptoms']))
             row_tags = set(json.loads(incident['tags']))
             
-            # Simple scoring mechanism
             tag_matches = len(set(tags).intersection(row_tags))
             symptom_matches = len(set(symptoms).intersection(row_symptoms))
             score = (tag_matches * 2) + symptom_matches
@@ -97,10 +195,10 @@ class IncidentMemory:
                 incident['symptoms'] = list(row_symptoms)
                 incident['tags'] = list(row_tags)
                 incident['actions_taken'] = json.loads(incident['actions_taken'])
-                incident['score'] = score
+                incident['score'] = float(score)
+                del incident['embedding']
                 scored_incidents.append(incident)
                 
-        # Sort by score DESC, then timestamp DESC
         scored_incidents.sort(key=lambda x: (x['score'], x['timestamp']), reverse=True)
         return scored_incidents[:limit]
 

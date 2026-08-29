@@ -44,12 +44,11 @@ A multi-agent system that **autonomously detects, diagnoses, and fixes failures*
 
 ### Agent Pipeline (sequential, reliable)
 
-| Agent | Role | Key Actions |
-|-------|------|-------------|
-| **Monitor** | Detect anomalies | Check container status, Redis connectivity, HTTP health endpoints, Prometheus metrics |
-| **Diagnosis** | Find root cause | Match symptoms to known patterns (rules), query memory for similar past incidents, optional LLM reasoning |
-| **Remediation** | Execute fix | Restart containers, restore config from backup, restart Redis — all idempotent |
-| **Verifier** | Confirm resolution | Wait cooldown, re-check health, store incident+outcome in memory |
+* **Monitor**: Checks Docker API, HTTP, Prometheus.
+* **Diagnosis**: Maps anomalies to root causes, queries memory for similar issues, supports optional Groq LLM validation.
+* **Remediation**: Executes Docker Compose actions safely.
+* **Verifier**: Verifies recovery, initiates cooldown.
+* **Memory**: Local SQLite-backed memory store. Uses `sentence-transformers` (`all-MiniLM-L6-v2`) to compute text embeddings and perform fast in-memory cosine similarity searches. It degrades gracefully to keyword/tag matching if the model isn't available or the DB is empty. Fully offline by default, no API keys required.
 
 ### 3 Supported Failure Modes
 
