@@ -1,0 +1,89 @@
+name: Anti-Venom CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # -----------------------------------------------------------------------
+  # Job 1: Unit Tests — fast, no Docker required
+  # -----------------------------------------------------------------------
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-timeout
+
+      - name: Run unit tests
+        run: pytest -m unit -v --tb=short
+
+  # -----------------------------------------------------------------------
+  # Job 2: Integration Tests — requires Docker Compose stack
+  # -----------------------------------------------------------------------
+  integration-tests:
+    runs-on: ubuntu-latest
+    needs: unit-tests  # Only run if unit tests pass
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-timeout
+
+      - name: Create config directory
+        run: |
+          mkdir -p config data
+          cp config/.env.backup config/.env 2>/dev/null || echo -e "REDIS_URL=redis://redis:6379/0\nLOG_LEVEL=INFO" > config/.env
+
+      - name: Build and start Docker Compose stack
+        run: |
+          docker compose -p anti-venom up -d --build
+          echo "Waiting for services to become healthy..."
+          # Wait up to 60 seconds for all services to be healthy
+          for i in $(seq 1 30); do
+            if docker compose -p anti-venom ps --format json | python3 -c "
+          import sys, json
+          services = [json.loads(line) for line in sys.stdin if line.strip()]
+          healthy = all(s.get('Health','') == 'healthy' or s.get('State','') == 'running' for s in services)
+          sys.exit(0 if healthy else 1)
+          " 2>/dev/null; then
+              echo "All services healthy after ${i}*2 seconds"
+              break
+            fi
+            sleep 2
+          done
+          docker compose -p anti-venom ps
+
+      - name: Run integration tests
+        run: pytest -m integration -v --tb=long --timeout=120
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          echo "=== Docker Compose Logs ==="
+          docker compose -p anti-venom logs --tail=100
+          echo "=== Container Status ==="
+          docker compose -p anti-venom ps -a
+
+      - name: Tear down stack
+        if: always()
+        run: docker compose -p anti-venom down -v --remove-orphans

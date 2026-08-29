@@ -1,0 +1,14 @@
+[project]
+name = "anti-venom"
+version = "0.1.0"
+description = "Self-Healing DevOps Swarm"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "unit: Unit tests — no Docker, no network, fast (mocked dependencies)",
+    "integration: Integration tests — requires Docker Compose stack running",
+]
+# Default: only run unit tests (integration tests require --docker)
+addopts = "-v --tb=short"
