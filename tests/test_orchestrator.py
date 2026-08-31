@@ -28,8 +28,16 @@ def mock_agents():
 
 @pytest.mark.unit
 def test_group_anomalies(mock_agents):
-    """Test that anomalies are grouped correctly into global vs independent."""
+    """Test that anomalies are grouped correctly by structural dependency edges."""
     orchestrator = SwarmOrchestrator()
+    
+    # Mock edges to control grouping
+    orchestrator.topology.edges = {
+        'api': ['redis'],
+        'redis': [],
+        'worker': [],  # no edge to redis in this test to keep it independent
+        'db': []
+    }
     
     anomalies = [
         {"service": "api", "tags": ["api_degraded", "dependency_failure"]},
@@ -41,12 +49,15 @@ def test_group_anomalies(mock_agents):
     
     groups = orchestrator._group_anomalies(anomalies)
     
-    assert "__global_dependency__" in groups
-    assert len(groups["__global_dependency__"]) == 2  # api and redis
+    # api and redis are connected
+    assert "api_redis" in groups
+    assert len(groups["api_redis"]) == 2
     
+    # worker is failing, but has no dependency on redis in our mock, so it stays independent
     assert "worker" in groups
-    assert len(groups["worker"]) == 2  # worker crash and unreachable
+    assert len(groups["worker"]) == 2
     
+    # db is completely independent
     assert "db" in groups
     assert len(groups["db"]) == 1
 
@@ -183,3 +194,41 @@ def test_slow_remediation_does_not_block_others(mock_agents):
     assert success is True
     assert fast_done.is_set()
     assert orchestrator.verifier.verify.call_count == 2
+
+
+@pytest.mark.unit
+def test_config_error_grouping(mock_agents):
+    """Test that config_error groups otherwise independent services via the shared config node."""
+    orchestrator = SwarmOrchestrator()
+    
+    # Mock edges matching standard topology
+    orchestrator.topology.edges = {
+        'api': ['redis', 'config'],
+        'worker': ['redis', 'config'],
+        'redis': [],
+        'config': []
+    }
+    
+    # Case 1: Independent crashes on api and worker (no config error)
+    crash_anomalies = [
+        {"service": "api", "tags": ["container_crash"]},
+        {"service": "worker", "tags": ["container_crash"]}
+    ]
+    crash_groups = orchestrator._group_anomalies(crash_anomalies)
+    
+    # They should NOT be grouped because redis/config are not failing
+    assert "api" in crash_groups
+    assert "worker" in crash_groups
+    assert "api_config_worker" not in crash_groups
+    assert "api_worker" not in crash_groups
+    
+    # Case 2: Config error on both api and worker
+    config_anomalies = [
+        {"service": "api", "tags": ["config_error"]},
+        {"service": "worker", "tags": ["config_error"]}
+    ]
+    config_groups = orchestrator._group_anomalies(config_anomalies)
+    
+    # They SHOULD be grouped into a single component involving 'config'
+    assert "api_config_worker" in config_groups
+    assert len(config_groups["api_config_worker"]) == 2

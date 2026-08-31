@@ -11,6 +11,8 @@ from .monitor import MonitorAgent
 from .diagnosis import DiagnosisAgent
 from .remediation import RemediationAgent
 from .verifier import VerifierAgent
+from .reporter import ReportGenerator
+from .topology import ServiceTopology
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(name)s] %(levelname)s: %(message)s')
 logger = logging.getLogger(__name__)
@@ -41,6 +43,12 @@ class SwarmOrchestrator:
             memory=self.memory, 
             cooldown=config.get('cooldown', 15)
         )
+        compose_file = config.get('compose_file', 'docker-compose.yml')
+        self.topology = ServiceTopology(compose_file=compose_file)
+        self.reporter = ReportGenerator(
+            reports_dir=config.get('reports_dir', 'reports'),
+            topology=self.topology,
+        )
         self._service_locks: Dict[str, threading.Lock] = {}
         self._global_lock = threading.Lock()
 
@@ -51,26 +59,55 @@ class SwarmOrchestrator:
             return self._service_locks[group_name]
 
     def _group_anomalies(self, anomalies: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
-        """Groups anomalies by service, combining dependency failures into a global group."""
+        """Groups anomalies structurally: services connected by a dependency edge are grouped together."""
         groups = {}
-        global_anomalies = []
-        independent_anomalies = []
         
+        failing_services = set()
         for a in anomalies:
-            tags = a.get('tags', [])
-            if 'redis_down' in tags or 'dependency_failure' in tags or 'config_error' in tags:
-                global_anomalies.append(a)
-            else:
-                independent_anomalies.append(a)
-                
-        if global_anomalies:
-            groups['__global_dependency__'] = global_anomalies
-            
-        for a in independent_anomalies:
             svc = a.get('service', 'unknown')
-            if svc not in groups:
-                groups[svc] = []
-            groups[svc].append(a)
+            if svc != 'unknown':
+                failing_services.add(svc)
+            
+            # If the anomaly relates to configuration, mark the shared config resource as failing
+            tags = a.get('tags', [])
+            if 'config_error' in tags or 'config_corruption' in tags:
+                failing_services.add('config')
+                
+        # Build undirected adjacency list for failing services
+        adj = {svc: set() for svc in failing_services}
+        for svc in failing_services:
+            for dep in self.topology.get_dependencies(svc):
+                if dep in failing_services:
+                    adj[svc].add(dep)
+                    adj[dep].add(svc)
+                    
+        # Find connected components among failing services
+        visited = set()
+        components = []
+        for svc in failing_services:
+            if svc not in visited:
+                comp = set()
+                queue = [svc]
+                while queue:
+                    curr = queue.pop(0)
+                    if curr not in visited:
+                        visited.add(curr)
+                        comp.add(curr)
+                        queue.extend(adj[curr] - visited)
+                components.append(comp)
+                
+        # Group anomalies by their connected component
+        for comp in components:
+            comp_list = sorted(comp)
+            group_name = "_".join(comp_list)
+            
+            comp_anomalies = [a for a in anomalies if a.get('service') in comp]
+            groups[group_name] = comp_anomalies
+            
+        # Handle anomalies without a valid service name
+        unknown_anomalies = [a for a in anomalies if a.get('service', 'unknown') == 'unknown']
+        if unknown_anomalies:
+            groups['unknown'] = unknown_anomalies
             
         return groups
 
@@ -85,6 +122,7 @@ class SwarmOrchestrator:
 
         try:
             logger.warning(f"Initiating self-healing swarm for group '{group_name}' ({len(anomalies)} anomalies)...")
+            detection_time = anomalies[0].get('timestamp') if anomalies else None
             retries = 0
             while retries <= self.max_retries:
                 if retries > 0:
@@ -93,10 +131,23 @@ class SwarmOrchestrator:
                 diagnosis = self.diagnosis.diagnose(anomalies)
                 logger.info(f"Diagnosis completed for '{group_name}': {diagnosis.get('root_cause')} | {diagnosis.get('reasoning')}")
                 
+                # Fetch full similar incidents for the report (diagnosis only stores IDs)
+                similar_incidents = self.memory.retrieve_similar(
+                    diagnosis.get('symptoms', []),
+                    diagnosis.get('tags', []),
+                    limit=3
+                )
+                
                 remediation_result = self.remediation.execute(diagnosis)
                 logger.info(f"Remediation finished for '{group_name}'. Success: {remediation_result.get('success')}")
                 
                 verification = self.verifier.verify(diagnosis, remediation_result)
+                
+                # Generate report for every completed cycle (success or failure)
+                self._write_report(
+                    anomalies, diagnosis, remediation_result,
+                    verification, similar_incidents, group_name, detection_time
+                )
                 
                 if verification.get('verified'):
                     logger.info(f"Incident fully verified and resolved for '{group_name}'.")
@@ -115,6 +166,35 @@ class SwarmOrchestrator:
             return False
         finally:
             lock.release()
+
+    def _write_report(
+        self,
+        anomalies: List[Dict[str, Any]],
+        diagnosis: Dict[str, Any],
+        remediation_result: Dict[str, Any],
+        verification: Dict[str, Any],
+        similar_incidents: List[Dict[str, Any]],
+        group_name: str,
+        detection_time: str = None,
+    ):
+        """Generate and write an incident report. Failures are logged but never
+        propagated — report generation must never break the healing loop."""
+        try:
+            report = self.reporter.generate(
+                anomalies=anomalies,
+                diagnosis=diagnosis,
+                remediation_result=remediation_result,
+                verification=verification,
+                similar_incidents=similar_incidents,
+                detection_time=detection_time,
+            )
+            self.reporter.write_report(
+                report_content=report,
+                group_name=group_name,
+                root_cause=diagnosis.get('root_cause', 'unknown'),
+            )
+        except Exception as e:
+            logger.error(f"Failed to write incident report for '{group_name}': {e}")
 
     def run_once(self) -> bool:
         """Executes a single monitoring and healing cycle. Returns True if healthy or resolved."""

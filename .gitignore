@@ -10,3 +10,5 @@ dist/
 build/
 .venv/
 venv/
+reports/
+!reports/example_redis_incident.md

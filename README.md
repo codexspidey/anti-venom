@@ -150,17 +150,61 @@ anti-venom/
 │   ├── diagnosis.py            # Root-cause analysis engine
 │   ├── remediation.py          # Docker command execution
 │   ├── verifier.py             # Post-action validation
+│   ├── reporter.py             # Markdown incident report generation
 │   └── orchestrator.py         # Control loop
 ├── chaos/                      # Failure injection utilities
 │   └── inject.py               
 ├── config/                     # Mounted service configurations
 │   ├── .env                    # Active configuration (susceptible to corruption)
 │   └── .env.backup             # Known-good configuration state
+├── reports/                    # Auto-generated incident reports (gitignored)
 ├── scripts/
 │   ├── start.sh                # Initialization script
 │   └── demo.sh                 # Demonstration script
 └── data/                       
     └── incidents.db            # SQLite incident database (created at runtime)
+```
+
+---
+
+## Incident Reports
+
+After every healing cycle (resolved or failed), the orchestrator automatically generates a Markdown incident report and writes it to the `reports/` directory. Reports are designed to give a human engineer immediate context without digging through logs.
+
+Each report includes:
+- A human-readable title and outcome status
+- Detection timestamp and total resolution duration
+- The detected symptoms, formatted readably
+- Root cause diagnosis with confidence score and reasoning
+- Exact remediation actions executed and their results
+- Verification outcome and remaining issues (if any)
+- Similar past incidents retrieved from memory, with similarity scores
+
+Failed incidents are flagged with an `UNRESOLVED` banner at the top of the report.
+
+A full example is available at [`reports/example_redis_incident.md`](reports/example_redis_incident.md). Here is a truncated snippet:
+
+```markdown
+# Incident: Redis dependency failure (api, redis)
+
+| Field | Value |
+|-------|-------|
+| **Outcome** | Resolved |
+| **Detected** | 2026-08-29T14:32:10+00:00 |
+| **Duration** | 29.2s |
+| **Root cause** | `dependency_failure_redis` |
+| **Confidence** | 95% |
+
+## Detected Symptoms
+
+- **redis** (critical): Cannot connect to Redis on localhost:6379
+- **api** (high): API reports degraded status: redis=False
+
+## Remediation
+
+1. `restart_redis` — Success: restart_redis
+2. `wait_and_verify` — Success: wait_and_verify
+3. `restart_container:api` — Success: restart_container:api
 ```
 
 ---
