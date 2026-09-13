@@ -3,6 +3,7 @@ import time
 import argparse
 import sys
 import threading
+from datetime import datetime, timezone
 from typing import Dict, Any, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -13,6 +14,11 @@ from .remediation import RemediationAgent
 from .verifier import VerifierAgent
 from .reporter import ReportGenerator
 from .topology import ServiceTopology
+from .circuit_breaker import CircuitBreakerRegistry
+from .notifier import NotificationManager
+from .metrics import MetricsCollector, MetricsServer
+from .playbook import PlaybookEngine
+from .dashboard import DashboardRenderer, DashboardManager
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(name)s] %(levelname)s: %(message)s')
 logger = logging.getLogger(__name__)
@@ -51,6 +57,30 @@ class SwarmOrchestrator:
         )
         self._service_locks: Dict[str, threading.Lock] = {}
         self._global_lock = threading.Lock()
+
+        # --- New subsystems ---
+        self.circuit_breakers = CircuitBreakerRegistry(
+            failure_threshold=config.get('cb_failure_threshold', 3),
+            window_seconds=config.get('cb_window_seconds', 300.0),
+            recovery_timeout=config.get('cb_recovery_timeout', 120.0),
+        )
+        self.notifier = NotificationManager()
+        self.metrics = MetricsCollector()
+        self.playbooks = PlaybookEngine(
+            playbooks_dir=config.get('playbooks_dir', 'playbooks'),
+        )
+        self._dashboard_renderer = DashboardRenderer()
+        self._dashboard_manager: DashboardManager | None = None
+        self._recent_events: List[str] = []
+        self._active_incidents: List[str] = []
+        self._active_incidents_lock = threading.Lock()
+
+        # Optionally start Prometheus metrics server
+        metrics_port = config.get('metrics_port', 0)
+        self._metrics_server: MetricsServer | None = None
+        if metrics_port:
+            self._metrics_server = MetricsServer(self.metrics, port=metrics_port)
+            self._metrics_server.start()
 
     def _get_lock_for_group(self, group_name: str) -> threading.Lock:
         with self._global_lock:
@@ -120,16 +150,43 @@ class SwarmOrchestrator:
             logger.info(f"Skipping group '{group_name}' as remediation is already in progress.")
             return False
 
+        # Track active incidents for dashboard
+        with self._active_incidents_lock:
+            self._active_incidents.append(group_name)
+
         try:
             logger.warning(f"Initiating self-healing swarm for group '{group_name}' ({len(anomalies)} anomalies)...")
             detection_time = anomalies[0].get('timestamp') if anomalies else None
+
+            # --- Circuit Breaker Gate ---
+            cb = self.circuit_breakers.get(group_name)
+            if not cb.should_allow():
+                logger.warning(f"Circuit breaker OPEN for '{group_name}' — skipping remediation.")
+                self._log_event(f"⛔ Circuit breaker OPEN for '{group_name}'")
+                self.notifier.notify('incident.escalated', {
+                    'service_group': group_name,
+                    'reason': 'circuit_breaker_open',
+                })
+                return False
+
+            # --- Notify: incident detected ---
+            root_cause_initial = 'unknown'
+            self.notifier.notify('incident.detected', {
+                'service_group': group_name,
+                'anomaly_count': len(anomalies),
+            })
+            self.metrics.inc_incidents_detected(group_name, root_cause_initial)
+            self._log_event(f"🚨 Incident detected for '{group_name}' ({len(anomalies)} anomalies)")
+
             retries = 0
+            cycle_start = time.time()
             while retries <= self.max_retries:
                 if retries > 0:
                     logger.info(f"Retrying healing process for '{group_name}' (Attempt {retries}/{self.max_retries})...")
                     
                 diagnosis = self.diagnosis.diagnose(anomalies)
-                logger.info(f"Diagnosis completed for '{group_name}': {diagnosis.get('root_cause')} | {diagnosis.get('reasoning')}")
+                root_cause = diagnosis.get('root_cause', 'unknown')
+                logger.info(f"Diagnosis completed for '{group_name}': {root_cause} | {diagnosis.get('reasoning')}")
                 
                 # Fetch full similar incidents for the report (diagnosis only stores IDs)
                 similar_incidents = self.memory.retrieve_similar(
@@ -151,6 +208,17 @@ class SwarmOrchestrator:
                 
                 if verification.get('verified'):
                     logger.info(f"Incident fully verified and resolved for '{group_name}'.")
+                    cb.record_success()
+                    duration = time.time() - cycle_start
+                    self.metrics.inc_incidents_resolved(group_name)
+                    self.metrics.observe_remediation_duration(group_name, duration)
+                    self.notifier.notify('incident.resolved', {
+                        'service_group': group_name,
+                        'root_cause': root_cause,
+                        'confidence': diagnosis.get('confidence', 0),
+                        'duration': f'{duration:.1f}s',
+                    })
+                    self._log_event(f"✅ Resolved '{group_name}' in {duration:.1f}s")
                     return True
                     
                 retries += 1
@@ -160,11 +228,26 @@ class SwarmOrchestrator:
                 anomalies = self._group_anomalies(all_anomalies).get(group_name, [])
                 if not anomalies:
                     logger.info(f"Anomalies for '{group_name}' cleared implicitly during retry.")
+                    cb.record_success()
+                    self.metrics.inc_incidents_resolved(group_name)
+                    self._log_event(f"✅ '{group_name}' cleared during retry")
                     return True
 
+            # Max retries exhausted
             logger.critical(f"ESCALATION: Failed to resolve issue for '{group_name}' after {self.max_retries} retries.")
+            cb.record_failure()
+            self.metrics.inc_incidents_failed(group_name)
+            self.notifier.notify('incident.escalated', {
+                'service_group': group_name,
+                'root_cause': root_cause,
+                'reason': 'max_retries_exhausted',
+            })
+            self._log_event(f"❌ ESCALATION: '{group_name}' unresolved after {self.max_retries} retries")
             return False
         finally:
+            with self._active_incidents_lock:
+                if group_name in self._active_incidents:
+                    self._active_incidents.remove(group_name)
             lock.release()
 
     def _write_report(
@@ -196,12 +279,55 @@ class SwarmOrchestrator:
         except Exception as e:
             logger.error(f"Failed to write incident report for '{group_name}': {e}")
 
+    def _log_event(self, message: str) -> None:
+        """Append a timestamped message to the recent events list for dashboard display."""
+        ts = datetime.now(timezone.utc).strftime('%H:%M:%S')
+        self._recent_events.append(f'[{ts}] {message}')
+        # Keep the last 50 events
+        if len(self._recent_events) > 50:
+            self._recent_events = self._recent_events[-50:]
+
+    def _update_metrics_gauges(self) -> None:
+        """Push current memory and circuit breaker state into metrics gauges."""
+        try:
+            stats = self.memory.get_stats()
+            self.metrics.set_memory_total(stats.get('total_incidents', 0))
+            self.metrics.set_memory_mttr(stats.get('avg_resolution_time', 0.0))
+            with self._active_incidents_lock:
+                self.metrics.set_active_incidents(len(self._active_incidents))
+            for group, state in self.circuit_breakers.get_all_states().items():
+                self.metrics.set_circuit_breaker_state(group, state)
+        except Exception:
+            pass  # Never break the loop for metrics
+
+    def get_dashboard_state(self) -> Dict[str, Any]:
+        """Build a state snapshot for the terminal dashboard."""
+        try:
+            stats = self.memory.get_stats()
+        except Exception:
+            stats = {}
+        return {
+            'services': {},  # Populated by monitor during run
+            'active_incidents': list(self._active_incidents),
+            'circuit_breakers': self.circuit_breakers.get_all_states(),
+            'memory_stats': {
+                'total_incidents': stats.get('total_incidents', 0),
+                'resolved_count': stats.get('resolved_count', 0),
+                'avg_resolution_time': stats.get('avg_resolution_time', 0.0),
+            },
+            'recent_events': list(self._recent_events[-15:]),
+            'topology_services': self.topology.all_services(),
+            'topology_edges': dict(self.topology.edges),
+        }
+
     def run_once(self) -> bool:
         """Executes a single monitoring and healing cycle. Returns True if healthy or resolved."""
         anomalies = self.monitor.check_health()
+        self._update_metrics_gauges()
         
         if not anomalies:
             logger.info("All systems healthy. No anomalies detected.")
+            self._log_event('✅ All systems healthy')
             return True
             
         grouped_anomalies = self._group_anomalies(anomalies)
@@ -216,7 +342,8 @@ class SwarmOrchestrator:
             for future in as_completed(futures):
                 if not future.result():
                     all_resolved = False
-                    
+
+        self._update_metrics_gauges()
         return all_resolved
 
     def run(self):
@@ -235,6 +362,10 @@ class SwarmOrchestrator:
             
     def shutdown(self):
         """Cleanup resources on exit."""
+        if self._metrics_server:
+            self._metrics_server.stop()
+        if self._dashboard_manager:
+            self._dashboard_manager.stop()
         logger.info("Swarm Orchestrator shutdown complete.")
 
 if __name__ == "__main__":
@@ -245,6 +376,9 @@ if __name__ == "__main__":
     parser.add_argument('--compose-file', type=str, default='docker-compose.yml', help="Path to docker-compose file")
     parser.add_argument('--db-path', type=str, default='data/incidents.db', help="Path to SQLite memory database")
     parser.add_argument('--once', action='store_true', help="Run a single cycle and exit")
+    parser.add_argument('--dashboard', action='store_true', help="Enable real-time terminal dashboard")
+    parser.add_argument('--metrics-port', type=int, default=9100, help="Port for Prometheus metrics server (0 to disable)")
+    parser.add_argument('--playbooks-dir', type=str, default='playbooks', help="Path to YAML remediation playbooks")
     
     args = parser.parse_args()
     
@@ -256,10 +390,16 @@ if __name__ == "__main__":
         'poll_interval': args.poll_interval,
         'cooldown': args.cooldown,
         'compose_file': args.compose_file,
-        'db_path': args.db_path
+        'db_path': args.db_path,
+        'metrics_port': args.metrics_port,
+        'playbooks_dir': args.playbooks_dir,
     }
     
     orchestrator = SwarmOrchestrator(config=config)
+    
+    if args.dashboard:
+        orchestrator._dashboard_manager = DashboardManager(poll_interval=2.0)
+        orchestrator._dashboard_manager.start(orchestrator.get_dashboard_state)
     
     if args.once:
         success = orchestrator.run_once()
