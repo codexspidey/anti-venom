@@ -1,0 +1,11 @@
+name: Redis Dependency Failure
+trigger:
+  tags: [redis_down, dependency_failure]
+  root_cause: dependency_failure_redis
+actions:
+  - restart_redis
+  - wait_and_verify
+  - "restart_container:${affected_service}"
+timeout: 60
+max_retries: 2
+escalate_after: 3

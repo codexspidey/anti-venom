@@ -1,0 +1,10 @@
+name: Configuration File Corruption
+trigger:
+  tags: [config_error, config_corruption]
+  root_cause: config_corruption
+actions:
+  - restore_config
+  - "recreate_container:${affected_service}"
+timeout: 60
+max_retries: 2
+escalate_after: 3

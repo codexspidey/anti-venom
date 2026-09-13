@@ -1,0 +1,9 @@
+name: Container Process Crash
+trigger:
+  tags: [container_crash]
+  root_cause: container_crash
+actions:
+  - "restart_container:${affected_service}"
+timeout: 30
+max_retries: 2
+escalate_after: 3
