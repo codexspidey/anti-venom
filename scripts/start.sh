@@ -17,6 +17,10 @@ fi
 echo '📦 Installing agent dependencies...'
 pip install -r requirements.txt -q
 
+# Pre-seed incident memory
+echo '🧠 Seeding incident memory...'
+python scripts/seed_memory.py || echo 'Memory seeding skipped (non-critical)'
+
 # Build and start Docker Compose stack
 echo '🐳 Starting Docker Compose stack...'
 docker compose -p anti-venom up -d --build
@@ -34,8 +38,12 @@ echo ''
 echo '✅ Stack is up! Run the agents with:'
 echo '   python -m agents.orchestrator'
 echo ''
+echo '📊 With live dashboard:'
+echo '   python -m agents.orchestrator --dashboard'
+echo ''
 echo '💉 Inject chaos with:'
 echo '   python chaos/inject.py crash --service api'
 echo '   python chaos/inject.py config-corrupt'
 echo '   python chaos/inject.py redis-down'
 echo '   python chaos/inject.py random'
+

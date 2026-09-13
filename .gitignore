@@ -12,3 +12,4 @@ build/
 venv/
 reports/
 !reports/example_redis_incident.md
+!playbooks/
